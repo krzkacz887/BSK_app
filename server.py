@@ -1,0 +1,68 @@
+import os
+from fastapi import FastAPI
+import requests, base64, hashlib
+from cryptography.hazmat.primitives.asymmetric import rsa, padding
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+import uvicorn
+
+app = FastAPI()
+my_id = hashlib.sha256(b"SuperServer").hexdigest()
+my_priv_key = rsa.generate_private_key(65537, 2048)
+my_pub_key = my_priv_key.public_key()
+session_key = None
+
+
+@app.on_event("startup")
+def login():
+    ttp_pk_pem = requests.get("http://localhost:8000/get_key").json()['pk']
+    ttp_pk = serialization.load_pem_public_key(ttp_pk_pem.encode())
+
+    enc_id = base64.b64encode(ttp_pk.encrypt(
+        my_id.encode(), padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+    )).decode()
+
+    pk_pem = my_pub_key.public_bytes(serialization.Encoding.PEM,
+                                     serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+    requests.post("http://localhost:8000/register", json={"encrypted_id": enc_id, "public_key": pk_pem})
+
+
+@app.post("/request_service")
+def service(data: dict):
+    global session_key
+    # Przesłanie prośby do TTP o autentykację i klucz sesji
+    auth_req = {"user_id": data['user_id'], "server_id": my_id}
+    res = requests.post("http://localhost:8000/authenticate", json=auth_req).json()
+
+    # Odszyfrowanie klucza sesji
+    enc_ks = base64.b64decode(res['ks_server'])
+    session_key = my_priv_key.decrypt(
+        enc_ks, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+    )
+    return {"status": "Auth OK", "ks_user_encrypted": res['ks_user']}
+
+@app.post("/multiply")
+def multiply(data: dict):
+    global session_key
+
+    nonce = base64.b64decode(data['nonce'])
+    ciphertext = base64.b64decode(data['ciphertext'])
+    tag = base64.b64decode(data['tag'])
+
+    decryptor = Cipher(algorithms.AES(session_key), modes.GCM(nonce, tag)).decryptor()
+    decrypted_msg = decryptor.update(ciphertext) + decryptor.finalize()
+    print(f"Otrzymano od klienta: {decrypted_msg.decode()}")
+
+    response_text = f"Serwer zwraca: {int(decrypted_msg.decode())*2}".encode()
+    new_nonce = os.urandom(12)
+    encryptor = Cipher(algorithms.AES(session_key), modes.GCM(new_nonce)).encryptor()
+
+    res_ciphertext = encryptor.update(response_text) + encryptor.finalize()
+
+    return {
+        "ciphertext": base64.b64encode(res_ciphertext).decode(),
+        "nonce": base64.b64encode(new_nonce).decode(),
+        "tag": base64.b64encode(encryptor.tag).decode()
+    }
+
+uvicorn.run(app, host="0.0.0.0", port=8001)
