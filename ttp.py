@@ -1,3 +1,4 @@
+from cryptography.hazmat.backends import default_backend
 from fastapi import FastAPI, HTTPException
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.hazmat.primitives import hashes, serialization
@@ -7,10 +8,14 @@ import datetime
 import base64
 import os
 import uvicorn
+import logging
+import requests
 
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - [TTP] - %(levelname)s - %(message)s')
 app = FastAPI()
 
-ttp_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+ttp_private_key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
 ttp_public_key = ttp_private_key.public_key()
 
 registered_entities = {}
@@ -27,9 +32,24 @@ def create_cert(subject_name, public_key):
         ).sign(ttp_private_key, hashes.SHA256())
     return cert.public_bytes(serialization.Encoding.PEM).decode()
 
+def verify_certificate_signature(cert_pem):
+    try:
+        cert = x509.load_pem_x509_certificate(cert_pem.encode(), default_backend())
+        ttp_public_key.verify(
+            cert.signature,
+            cert.tbs_certificate_bytes,
+            padding.PKCS1v15(),
+            cert.signature_hash_algorithm
+        )
+        common_name = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+        return True, common_name
+    except Exception as e:
+        logging.error(f"BŁĄD WERYFIKACJI PODPISU: Certyfikat został zmodyfikowany lub sfałszowany! {e}")
+        return False, None
 
 @app.get("/get_key")
 def get_key():
+    logging.info("Wysłano klucz publiczny TTP do klienta/serwera.")
     return {"pk": ttp_public_key.public_bytes(
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()}
 
@@ -43,27 +63,59 @@ async def register(data: dict):
     registered_entities[decrypted_id] = pk_obj
 
     cert = create_cert(decrypted_id, pk_obj)
+    logging.info(f"Pomyślnie zarejestrowano klienta/serwer i wystawiono certyfikat dla: {decrypted_id[:10]}...")
     return {"certificate": cert}
 
 
-@app.post("/authenticate")
-async def authenticate(data: dict):
-    user_id = data['user_id']
-    server_id = data['server_id']
+@app.post("/authenticate_server")
+async def authenticate_server(data: dict):
+    user_id = ttp_private_key.decrypt(
+        base64.b64decode(data['user_id']),
+        padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+    ).decode()
+
+    server_id = ttp_private_key.decrypt(
+        base64.b64decode(data['server_id']),
+        padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+    ).decode()
 
     if user_id not in registered_entities or server_id not in registered_entities:
+        logging.warning(f"Odmowa autentykacji: Niezarejestrowany klient.")
         raise HTTPException(status_code=401, detail="Entity not registered")
 
-    session_key = os.urandom(32)  # Klucz AES
+    logging.info(f"Serwer {server_id[:10]}... pomyślnie zweryfikowany przez TTP dla użytkownika {user_id[:10]}...")
+    return {"status": "Server auth. OK"}
+
+
+@app.post("/authenticate_user")
+async def authenticate_user(data: dict):
+    cert_pem = data['certificate']
+    server_id_raw = base64.b64decode(data['encrypted_server_id'])
+    is_valid, decrypted_user_id = verify_certificate_signature(cert_pem)
+
+    if not is_valid:
+        logging.critical("CRITICAL: Wykryto sfałszowany certyfikat użytkownika! Przerywam transakcję (Ochrona MitM).")
+        raise HTTPException(status_code=401, detail="CRITICAL: Forged certificate signature detected!")
+
+    decrypted_server_id = ttp_private_key.decrypt(server_id_raw,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)).decode()
+
+    session_key = os.urandom(32)
+    logging.info(f"Certyfikat poprawny. Generowanie klucza sesji dla {decrypted_user_id[:10]}...")
 
     def encrypt_ks(pk, ks):
-        return base64.b64encode(pk.encrypt(
-            ks, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
-        )).decode()
+        return base64.b64encode(pk.encrypt(ks,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(),label=None))).decode()
 
-    return {
-        "ks_user": encrypt_ks(registered_entities[user_id], session_key),
-        "ks_server": encrypt_ks(registered_entities[server_id], session_key)
-    }
+    ks_user_encrypted = encrypt_ks(registered_entities[decrypted_user_id], session_key)
+    ks_server_encrypted = encrypt_ks(registered_entities[decrypted_server_id], session_key)
+
+    try:
+        requests.post("http://localhost:8001/set_session_key", json={"ks_server": ks_server_encrypted})
+        logging.info("Wysłano zaszyfrowany klucz sesji do Serwera.")
+    except Exception as e:
+        logging.error(f"Nie udało się wysłać klucza do serwera: {e}")
+        raise HTTPException(status_code=500, detail="Failed to transmit session key to server")
+
+    logging.info("Wysłano zaszyfrowany klucz sesji do Użytkownika.")
+    return {"status": "User Auth. OK", "ks_user": ks_user_encrypted}
 
 uvicorn.run(app, host="0.0.0.0", port=8000)

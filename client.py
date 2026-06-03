@@ -16,9 +16,11 @@ class Client(ctk.CTk):
         self.geometry("500x600")
 
         self.my_id = hashlib.sha256(b"TestUser").hexdigest()
-        self.priv_key = rsa.generate_private_key(65537, 2048)
+        self.priv_key = rsa.generate_private_key(65537, 4096)
         self.pub_key = self.priv_key.public_key()
         self.session_key = None
+        self.ttp_public_key = None
+        self.my_certificate = None
 
         # GUI ====================================================
 
@@ -35,6 +37,9 @@ class Client(ctk.CTk):
         self.btn_service = ctk.CTkButton(self, text="2. Poproś o Usługę (Serwer)", command=self.request_service, state="disabled")
         self.btn_service.pack(pady=10)
 
+        self.btn_service_attack = ctk.CTkButton(self, text="2b. Poproś o Usługę (SFAŁSZOWANY certyfikat)", command=lambda: self.request_service(forge=True))
+        self.btn_service_attack.pack(pady=5)
+
         self.btn_mult = ctk.CTkButton(self, text="3. Wymień dane (Serwer)", command=self.exchange,state="disabled")
         self.btn_mult.pack(pady=10)
 
@@ -45,38 +50,75 @@ class Client(ctk.CTk):
         self.status_box.insert("end", f"> {message}\n")
         self.status_box.see("end")
 
-    # Rej ID w TTP =============================================
     def register_in_ttp(self):
         self.log("Pobieranie klucza publicznego TTP...")
         ttp_res = requests.get("http://localhost:8000/get_key").json()
-        ttp_pk = serialization.load_pem_public_key(ttp_res['pk'].encode())
+
+        self.ttp_public_key = serialization.load_pem_public_key(ttp_res['pk'].encode())
 
         self.log("Szyfrowanie ID i wysyłanie rejestracji...")
-        enc_id = base64.b64encode(ttp_pk.encrypt(self.my_id.encode(), padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))).decode()
+        enc_id = base64.b64encode(self.ttp_public_key.encrypt(
+            self.my_id.encode(),
+            padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+        )).decode()
 
-        pub_pem = self.pub_key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        pub_pem = self.pub_key.public_bytes(serialization.Encoding.PEM,
+                                            serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        raw_res = requests.post("http://localhost:8000/register", json={"encrypted_id": enc_id, "public_key": pub_pem})
 
-        reg_res = requests.post("http://localhost:8000/register", json={"encrypted_id": enc_id, "public_key": pub_pem})
-
-        if reg_res.status_code == 200:
-            self.log("Sukces: Zarejestrowano i otrzymano certyfikat.")
+        if raw_res.status_code == 200:
+            reg_res = raw_res.json()
+            self.my_certificate = reg_res['certificate']
+            self.log("Sukces: Zarejestrowano i otrzymano poprawny certyfikat X.509.")
             self.btn_service.configure(state="normal")
             self.btn_register.configure(state="disabled")
 
     # Zapytanie do Server ===========================================================
-    def request_service(self):
+    def request_service(self, forge=False):
         self.log("Wysyłanie Service Request do Serwera...")
+        server_id = hashlib.sha256(b"SuperServer").hexdigest()
         raw_res = requests.post("http://localhost:8001/request_service", json={"user_id": self.my_id})
         res = raw_res.json()
-        self.log("Otrzymano zaszyfrowany klucz sesji.")
-        enc_ks = base64.b64decode(res['ks_user_encrypted'])
 
-        self.session_key = self.priv_key.decrypt(enc_ks,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+        if res.get('status') == "User Auth. redirect":
+            self.log("Serwer autentykowany pomyślnie. Otrzymano przekierowanie: User Auth. redirect do TTP.")
 
-        if raw_res.status_code == 200:
-            self.log("SESJA OTWARTA. Klucz Ks: {self.session_key.hex()[:16]}...")
-            self.btn_service.configure(state="disabled")
-            self.btn_mult.configure(state="normal")
+            cert_to_send = self.my_certificate
+
+            if forge:
+                self.log("SYMULACJA ATAKU: Fałszowanie podpisu certyfikatu")
+                cert_to_send = cert_to_send.replace("A", "X").replace("e", "z")
+
+            self.log("Wysyłanie certyfikatu i intencji bezpośrednio do TTP...")
+            enc_server_id = base64.b64encode(self.ttp_public_key.encrypt(
+                server_id.encode(),
+                padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+            )).decode()
+
+            payload = {
+                "certificate": cert_to_send,
+                "encrypted_server_id": enc_server_id
+            }
+
+            auth_res = requests.post('http://localhost:8000/authenticate_user', json=payload)
+            if auth_res.status_code == 200:
+                auth_res = auth_res.json()
+                self.log("Otrzymano User Auth. OK od TTP wraz z kluczem sesji.")
+                enc_ks = base64.b64decode(auth_res['ks_user'])
+                self.session_key = self.priv_key.decrypt(enc_ks, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(), label=None))
+
+                self.log("SESJA OTWARTA. Pomyślnie odszyfrowano klucz sesji AES.")
+                self.btn_service.configure(state="disabled")
+                self.btn_service_attack.configure(state="disabled")
+                self.btn_mult.configure(state="normal")
+            else:
+                error = auth_res.json().get('detail', 'Nieznany błąd')
+                self.log(f"BŁĄD AUTENTYKACJI: TTP odrzuciło żądanie!")
+                self.log(f"Powód TTP: {error}")
+                if forge:
+                    self.log("SUKCES: System poprawnie wykrył modyfikację (atak MitM odparty)!")
+        else:
+            self.log("Błąd autentykacji środowiska.")
 
 
     # Komunikacja  klient - serwer ===============
