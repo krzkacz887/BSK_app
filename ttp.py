@@ -10,18 +10,29 @@ import os
 import uvicorn
 import logging
 import requests
-
+from typing import Dict, Tuple, Optional
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - [TTP] - %(levelname)s - %(message)s')
 app = FastAPI()
 
-ttp_private_key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
-ttp_public_key = ttp_private_key.public_key()
+## @var ttp_private_key
+#  @brief Prywatny klucz RSA serwera TTP.
+ttp_private_key: rsa.RSAPrivateKey = rsa.generate_private_key(public_exponent=65537, key_size=4096)
 
-registered_entities = {}
+## @var ttp_public_key
+#  @brief Publiczny klucz RSA serwera TTP.
+ttp_public_key: rsa.RSAPublicKey = ttp_private_key.public_key()
+
+## @var registered_entities
+#  @brief Słownik przechowujący zarejestrowane podmioty i ich klucze publiczne.
+registered_entities: Dict[str, rsa.RSAPublicKey] = {}
 
 
-def create_cert(subject_name, public_key):
+## @brief Tworzy i podpisuje certyfikat X.509 dla rejestrowanej encji.
+#  @param subject_name Unikalna nazwa podmiotu.
+#  @param public_key Klucz publiczny przypisany do encji.
+#  @return Wygenerowany certyfikat w formacie PEM (string).
+def create_cert(subject_name: str, public_key: rsa.RSAPublicKey) -> str:
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject_name)])
     cert = x509.CertificateBuilder().subject_name(subject).issuer_name(
         x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "TTP_ROOT")])
@@ -32,7 +43,10 @@ def create_cert(subject_name, public_key):
         ).sign(ttp_private_key, hashes.SHA256())
     return cert.public_bytes(serialization.Encoding.PEM).decode()
 
-def verify_certificate_signature(cert_pem):
+## @brief Weryfikuje podpis kryptograficzny certyfikatu X.509.
+#  @param cert_pem Zawartość certyfikatu w formacie PEM.
+#  @return Krotka zawierająca status weryfikacji oraz nazwę podmiotu (Common Name).
+def verify_certificate_signature(cert_pem: str) -> Tuple[bool, Optional[str]]:
     try:
         cert = x509.load_pem_x509_certificate(cert_pem.encode(), default_backend())
         ttp_public_key.verify(
@@ -47,15 +61,20 @@ def verify_certificate_signature(cert_pem):
         logging.error(f"BŁĄD WERYFIKACJI PODPISU: Certyfikat został zmodyfikowany lub sfałszowany! {e}")
         return False, None
 
+## @brief Udostępnia klucz publiczny TTP.
+#  @return Słownik z kluczem publicznym w formacie PEM.
 @app.get("/get_key")
-def get_key():
+def get_key() -> Dict[str, str]:
     logging.info("Wysłano klucz publiczny TTP do klienta/serwera.")
     return {"pk": ttp_public_key.public_bytes(
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()}
 
 
+## @brief Rejestruje nową encję i wystawia dla niej certyfikat X.509.
+#  @param data Dane rejestracyjne (zaszyfrowane ID oraz klucz publiczny).
+#  @return Słownik zawierający wystawiony certyfikat.
 @app.post("/register")
-async def register(data: dict):
+async def register(data: Dict[str, str]) -> Dict[str, str]:
     encrypted_id = base64.b64decode(data['encrypted_id'])
     decrypted_id = ttp_private_key.decrypt(encrypted_id, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)).decode()
 
@@ -67,8 +86,11 @@ async def register(data: dict):
     return {"certificate": cert}
 
 
+## @brief Dokonuje uwierzytelniania tożsamości serwera.
+#  @param data Słownik z zaszyfrowanymi identyfikatorami użytkownika i serwera.
+#  @return Status uwierzytelniania serwera.
 @app.post("/authenticate_server")
-async def authenticate_server(data: dict):
+async def authenticate_server(data: Dict[str, str]) -> Dict[str, str]:
     user_id = ttp_private_key.decrypt(
         base64.b64decode(data['user_id']),
         padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
@@ -87,8 +109,11 @@ async def authenticate_server(data: dict):
     return {"status": "Server auth. OK"}
 
 
+## @brief Uwierzytelnia użytkownika na podstawie certyfikatu i przekazuje klucz sesyjny.
+#  @param data Słownik z certyfikatem użytkownika i zaszyfrowanym ID serwera.
+#  @return Status oraz zaszyfrowany klucz sesyjny dla użytkownika.
 @app.post("/authenticate_user")
-async def authenticate_user(data: dict):
+async def authenticate_user(data: Dict[str, str]) -> Dict[str, str]:
     cert_pem = data['certificate']
     server_id_raw = base64.b64decode(data['encrypted_server_id'])
     is_valid, decrypted_user_id = verify_certificate_signature(cert_pem)
@@ -118,4 +143,5 @@ async def authenticate_user(data: dict):
     logging.info("Wysłano zaszyfrowany klucz sesji do Użytkownika.")
     return {"status": "User Auth. OK", "ks_user": ks_user_encrypted}
 
-uvicorn.run(app, host="0.0.0.0", port=8000)
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8000)

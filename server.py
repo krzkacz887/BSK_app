@@ -6,19 +6,38 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 import uvicorn
 import logging
-import requests
+from typing import Dict, Optional
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - [SERVER] - %(levelname)s - %(message)s')
 app = FastAPI()
-my_id = hashlib.sha256(b"SuperServer").hexdigest()
-my_priv_key = rsa.generate_private_key(65537, 4096)
-my_pub_key = my_priv_key.public_key()
-session_key = None
-ttp_pub_key = None
-my_certificate = None
 
+## @var my_id
+#  @brief Identyfikator serwera w postaci skrótu SHA-256.
+my_id: str = hashlib.sha256(b"SuperServer").hexdigest()
+
+## @var my_priv_key
+#  @brief Prywatny klucz RSA serwera.
+my_priv_key: rsa.RSAPrivateKey = rsa.generate_private_key(65537, 4096)
+
+## @var my_pub_key
+#  @brief Publiczny klucz RSA serwera.
+my_pub_key: rsa.RSAPublicKey = my_priv_key.public_key()
+
+## @var session_key
+#  @brief Wspólny klucz sesyjny AES przekazany z TTP.
+session_key: Optional[bytes] = None
+
+## @var ttp_pub_key
+#  @brief Publiczny klucz urzędu TTP.
+ttp_pub_key: Optional[rsa.RSAPublicKey] = None
+
+## @var my_certificate
+#  @brief Certyfikat X.509 serwera w formacie PEM.
+my_certificate: Optional[str] = None
+
+## @brief Logowanie serwera w bazie danych TTP podczas startu aplikacji.
 @app.on_event("startup")
-def login():
+def login() -> None:
     global ttp_pub_key, my_certificate
     logging.info("Inicjalizacja serwera i logowanie w TTP...")
     ttp_pk_pem = requests.get("http://localhost:8000/get_key").json()['pk']
@@ -31,8 +50,11 @@ def login():
     my_certificate = res['certificate']
     logging.info("Serwer pomyślnie zarejestrowany. Zapisano certyfikat X.509.")
 
+## @brief Przyjmuje zgłoszenie chęci komunikacji od klienta i inicjuje proces weryfikacji w TTP.
+#  @param data Słownik zawierający identyfikator użytkownika.
+#  @return Instrukcja przekierowania autentykacji do TTP.
 @app.post("/request_service")
-def service(data: dict):
+def service(data: Dict[str, str]) -> Dict[str, str]:
     logging.info(f"Otrzymano Service Request od klienta: {data['user_id'][:10]}...")
     global session_key, ttp_pub_key
     enc_user_id = base64.b64encode(ttp_pub_key.encrypt(data['user_id'].encode(),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))).decode()
@@ -51,8 +73,11 @@ def service(data: dict):
     else:
         raise HTTPException(status_code=401, detail="TTP rejected authentication")
 
+## @brief Odbiera i deszyfruje klucz sesyjny wysłany z urzędu TTP.
+#  @param data Słownik zawierający zaszyfrowany klucz sesyjny.
+#  @return Status potwierdzający zapisanie klucza.
 @app.post("/set_session_key")
-def set_session_key(data: dict):
+def set_session_key(data: Dict[str, str]) -> Dict[str, str]:
     global session_key
     enc_ks = base64.b64decode(data['ks_server'])
     session_key = my_priv_key.decrypt(
@@ -61,8 +86,11 @@ def set_session_key(data: dict):
     logging.info(f"Otrzymano i odszyfrowano klucz sesji od TTP. Klucz gotowy.")
     return {"status": "Key stored"}
 
+## @brief Realizuje bezpieczną usługę mnożenia danych z wykorzystaniem szyfrowania AES-GCM.
+#  @param data Paczka danych (ciphertext, nonce, tag).
+#  @return Słownik z zaszyfrowanym wynikiem operacji matematycznej.
 @app.post("/multiply")
-def multiply(data: dict):
+def multiply(data: Dict[str, str]) -> Dict[str, str]:
     global session_key
 
     nonce = base64.b64decode(data['nonce'])
@@ -85,4 +113,5 @@ def multiply(data: dict):
         "tag": base64.b64encode(encryptor.tag).decode()
     }
 
-uvicorn.run(app, host="0.0.0.0", port=8001)
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8001)
